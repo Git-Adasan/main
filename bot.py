@@ -16,6 +16,7 @@ from aiogram.types import (CallbackQuery, ChatMemberUpdated, ChatPermissions,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
 from media_check import is_bad_site, is_nsfw, load_domains
+from settings import enabled, has_custom_word, owner_of, register, router
 
 # ===== НАСТРОЙКИ =====
 load_dotenv()  # читает файл .env из этой папки
@@ -67,6 +68,7 @@ LOOKALIKE = str.maketrans("aceopxyk", "асеорхук")
 
 bot: Bot
 dp = Dispatcher()
+dp.include_router(router)
 flood = defaultdict(deque)
 repeats = defaultdict(deque)     # (чат, человек) -> [(время, текст)]
 last_report: dict = {}
@@ -75,7 +77,8 @@ last_welcome: dict = {}
 db = sqlite3.connect(os.getenv("DB_PATH", "warns.db"))
 db.execute("CREATE TABLE IF NOT EXISTS warns"
            "(chat INTEGER, user INTEGER, n INTEGER, PRIMARY KEY(chat, user))")
-db.execute("CREATE TABLE IF NOT EXISTS bad_sets(name TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE IF NOT EXISTS chat_sets"
+           "(chat INTEGER, name TEXT, PRIMARY KEY(chat, name))")
 db.execute("CREATE TABLE IF NOT EXISTS blacklist"
            "(chat INTEGER, user INTEGER, PRIMARY KEY(chat, user))")
 
@@ -174,21 +177,23 @@ def is_repeat(chat: int, user: int, text: str) -> bool:
     return sum(old == t for _, old in q) >= 3
 
 
-async def tell_admin(text: str, button: str = "", data: str = ""):
-    if not ADMIN_ID:
+async def tell_admin(chat_id: int, text: str, button: str = "", data: str = ""):
+    recipient = owner_of(chat_id) or ADMIN_ID
+    if not recipient:
         return
     markup = None
     if button:
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text=button, callback_data=data)]])
     try:
-        await bot.send_message(ADMIN_ID, text, reply_markup=markup, parse_mode=None)
+        await bot.send_message(recipient, text, reply_markup=markup, parse_mode=None)
     except Exception:
         logging.warning("Журнал не отправлен: напишите боту /start в личку")
 
 
 async def log_action(chat, user, action: str, message_text: str = ""):
     await tell_admin(
+        chat.id,
         f"{action}\nГруппа: {chat.title}\nКто: {user.full_name} (ID {user.id})"
         + (f"\nСообщение: {message_text[:300]}" if message_text else ""),
         "↩️ Отменить наказание", f"undo:{chat.id}:{user.id}")
@@ -247,9 +252,24 @@ def is_anonymous(m: Message) -> bool:
     return bool(m.sender_chat and m.sender_chat.id == m.chat.id)
 
 
-@dp.message(Command("start"), F.chat.type == "private")
-async def start(m: Message):
-    await m.answer(f"Я бот-модератор. Ваш ID: {m.from_user.id}")
+@dp.message(F.new_chat_members | F.left_chat_member, GROUP)
+async def delete_service(m: Message):
+    """Удаляет «присоединился» и «покинул группу»."""
+    if enabled(m.chat.id, "service"):
+        await m.delete()
+
+
+@dp.message(Command("settings"), GROUP)
+async def settings_command(m: Message):
+    anonymous = is_anonymous(m)
+    if not anonymous and (m.sender_chat
+                          or not await is_admin(m.chat.id, m.from_user.id)):
+        return await m.delete()
+    if anonymous:
+        return await m.answer("Отключите анонимность и повторите команду.")
+    register(m.chat, m.from_user.id)
+    await m.delete()
+    await m.answer(f"Настройки в личке: https://t.me/{(await bot.me()).username}?start=menu")
 
 
 @dp.message(Command("ban", "mute", "unmute", "warn"), GROUP)
@@ -301,7 +321,7 @@ async def admin_command(m: Message):
 async def report(m: Message):
     await m.delete()
     target = m.reply_to_message
-    if not target or target.sender_chat or not ADMIN_ID:
+    if not target or target.sender_chat or not (owner_of(m.chat.id) or ADMIN_ID):
         return
     key = (m.chat.id, m.from_user.id)
     if time.monotonic() - last_report.get(key, -60) < 60:  # не чаще раза в минуту
@@ -311,6 +331,7 @@ async def report(m: Message):
     link = (f"\nhttps://t.me/{m.chat.username}/{target.message_id}"
             if m.chat.username else "")
     await tell_admin(
+        m.chat.id,
         f"🆘 Жалоба от {m.from_user.full_name}\nГруппа: {m.chat.title}\n"
         f"На: {user.full_name} (ID {user.id})\n"
         f"Сообщение: {(target.text or target.caption or '[медиа]')[:300]}{link}",
@@ -320,10 +341,10 @@ async def report(m: Message):
 
 @dp.callback_query(F.data.startswith(("undo:", "ban:")))
 async def admin_button(c: CallbackQuery):
-    if c.from_user.id != ADMIN_ID:
-        return await c.answer("Нет доступа", show_alert=True)
     action, chat_id, user_id = c.data.split(":")
     chat_id, user_id = int(chat_id), int(user_id)
+    if c.from_user.id != ADMIN_ID and not await is_admin(chat_id, c.from_user.id):
+        return await c.answer("Нет доступа", show_alert=True)
     if action == "undo":
         await forgive(chat_id, user_id)
     elif await is_admin(chat_id, user_id):
@@ -362,7 +383,7 @@ async def bad_sticker(m: Message):
     st = m.reply_to_message and m.reply_to_message.sticker
     if not st or not st.set_name:
         return await m.answer("Ответьте командой /badsticker на стикер из набора.")
-    db.execute("INSERT OR IGNORE INTO bad_sets VALUES(?)", (st.set_name,))
+    db.execute("INSERT OR IGNORE INTO chat_sets VALUES(?,?)", (m.chat.id, st.set_name))
     db.commit()
     await m.reply_to_message.delete()
     await m.answer("Набор стикеров запрещён.")
@@ -379,32 +400,39 @@ async def moderate(m: Message):
     if not m.sender_chat and await is_admin(m.chat.id, m.from_user.id):
         return
 
+    chat = m.chat.id
+
+    def on(feature):
+        return enabled(chat, feature)
+
     name = m.sticker.set_name if m.sticker else None
     banned_set = name and db.execute(
-        "SELECT 1 FROM bad_sets WHERE name=?", (name,)).fetchone()
-    if banned_set or (name and STICKER_RE.search(name)):
+        "SELECT 1 FROM chat_sets WHERE chat=? AND name=?", (chat, name)).fetchone()
+    if on("stickers") and (banned_set or (name and STICKER_RE.search(name))):
         return await punish(m, "такие стикеры запрещены")
 
     links = get_links(m)
-    content = " ".join([m.text or m.caption or "", *links,
-                        m.via_bot.username if m.via_bot else ""])
-
-    if (is_banned_content(content) or any(is_bad_site(x) for x in links)
-            or (m.from_user.is_bot and not m.sender_chat)
-            or await is_nsfw(bot, m)):
-        return await ban_forever(m)
-    if any(not is_allowed(link) for link in links):
-        return await punish(m, "ссылки запрещены")
-    if has_mat(content):
-        return await punish(m, "мат запрещён")
     text = m.text or m.caption or ""
-    if is_ad(text):
+    content = " ".join([text, *links, m.via_bot.username if m.via_bot else ""])
+
+    if ((on("porn") and (is_banned_content(content)
+                         or any(is_bad_site(x) for x in links)))
+            or (on("bots") and m.from_user.is_bot and not m.sender_chat)
+            or (on("media") and await is_nsfw(bot, m))):
+        return await ban_forever(m)
+    if on("links") and any(not is_allowed(link) for link in links):
+        return await punish(m, "ссылки запрещены")
+    if on("mat") and has_mat(content):
+        return await punish(m, "мат запрещён")
+    if has_custom_word(chat, content):
+        return await punish(m, "запрещённое слово")
+    if on("ads") and is_ad(text):
         return await punish(m, "реклама запрещена")
-    if not m.edit_date and is_repeat(m.chat.id, m.from_user.id, text):
+    if on("repeat") and not m.edit_date and is_repeat(chat, m.from_user.id, text):
         return await punish(m, "повтор одного сообщения")
 
-    if not m.edit_date:
-        q = flood[(m.chat.id, m.from_user.id)]
+    if on("flood") and not m.edit_date:
+        q = flood[(chat, m.from_user.id)]
         now = time.monotonic()
         q.append(now)
         while now - q[0] > FLOOD_SECONDS:
@@ -421,11 +449,13 @@ async def on_join(event: ChatMemberUpdated):
     name = f"{user.full_name} {user.username or ''}"
     # тех, кого добавил админ, не проверяем
     if not await is_admin(event.chat.id, event.from_user.id):
-        if in_black(event.chat.id, user.id) or user.is_bot or is_banned_content(name):
+        cid = event.chat.id
+        if (in_black(cid, user.id) or (user.is_bot and enabled(cid, "bots"))
+                or (enabled(cid, "porn") and is_banned_content(name))):
             add_black(event.chat.id, user.id)
             await bot.ban_chat_member(event.chat.id, user.id)
             return await log_action(event.chat, user, "🚫 Бан при входе")
-    if user.is_bot:
+    if user.is_bot or not enabled(event.chat.id, "welcome"):
         return
     old = last_welcome.pop(event.chat.id, None)
     if old:  # старое приветствие убираем, чтобы не засорять чат

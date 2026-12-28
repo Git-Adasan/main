@@ -16,7 +16,7 @@ from aiogram.types import (CallbackQuery, ChatMemberUpdated, ChatPermissions,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
 from media_check import is_bad_site, is_nsfw, load_domains
-from settings import enabled, has_custom_word, owner_of, register, router
+from settings import enabled, has_custom_word, owner_of, register, router, setup_commands
 
 # ===== НАСТРОЙКИ =====
 load_dotenv()  # читает файл .env из этой папки
@@ -492,6 +492,7 @@ async def main():
     await start_web()
     load_domains()
     bot = Bot(TOKEN)
+    await setup_commands(bot)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 

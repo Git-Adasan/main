@@ -6,7 +6,10 @@ import sqlite3
 
 from aiogram import Bot, F, Router
 from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, Command
-from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
+from aiogram.types import (BotCommand, BotCommandScopeAllChatAdministrators,
+                           BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+                           CallbackQuery, ChatMemberUpdated, KeyboardButton,
+                           MenuButtonCommands, Message, ReplyKeyboardMarkup)
 from aiogram.types import InlineKeyboardButton as Btn
 from aiogram.types import InlineKeyboardMarkup as Kb
 from dotenv import load_dotenv
@@ -93,6 +96,29 @@ HELP = ("❓ <b>Команды в группе</b> (ответом на сооб
         "<b>Без ответа</b>\n/settings — настройки\n/unblack ID — разбанить")
 
 
+# маленькая клавиатура: одна строка, сворачивается после нажатия
+KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="⚙️ Меню"), KeyboardButton(text="❓ Помощь")]],
+    resize_keyboard=True, one_time_keyboard=True)
+
+
+async def setup_commands(bot: Bot):
+    """Кнопка «Меню» слева от поля ввода со списком команд."""
+    def cmds(*pairs):
+        return [BotCommand(command=c, description=d) for c, d in pairs]
+
+    report = ("report", "Пожаловаться (ответом на сообщение)")
+    await bot.set_my_commands(cmds(("menu", "Главное меню"), ("help", "Помощь")),
+                              scope=BotCommandScopeAllPrivateChats())
+    await bot.set_my_commands(cmds(report), scope=BotCommandScopeAllGroupChats())
+    await bot.set_my_commands(
+        cmds(("settings", "Настройки группы"), ("ban", "Забанить"), ("mute", "Мут"),
+             ("unmute", "Снять мут"), ("warn", "Предупреждение"),
+             ("badsticker", "Запретить набор стикеров"), report),
+        scope=BotCommandScopeAllChatAdministrators())
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+
+
 def back(data: str) -> list:
     return [Btn(text="⬅️ Назад", callback_data=data)]
 
@@ -162,9 +188,20 @@ async def bot_added(event: ChatMemberUpdated, bot: Bot):
         pass  # человек ещё не нажимал /start
 
 
+@router.message(Command("help"), F.chat.type == "private")
+@router.message(F.chat.type == "private", F.text == "❓ Помощь")
+async def help_message(m: Message):
+    waiting.pop(m.from_user.id, None)
+    await m.answer(HELP, parse_mode="HTML",
+                   reply_markup=Kb(inline_keyboard=[back("s:home")]))
+
+
+@router.message(F.chat.type == "private", F.text == "⚙️ Меню")
 @router.message(Command("start", "menu"), F.chat.type == "private")
 async def start(m: Message, bot: Bot):
     waiting.pop(m.from_user.id, None)
+    if (m.text or "").startswith("/start"):
+        await m.answer("Кнопки рядом с полем ввода 👇", reply_markup=KEYBOARD)
     await m.answer(f"{HOME}\n\nВаш ID: <code>{m.from_user.id}</code>",
                    parse_mode="HTML", reply_markup=await main_menu(bot))
 

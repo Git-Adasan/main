@@ -8,14 +8,17 @@ from collections import defaultdict, deque
 from datetime import timedelta
 
 from aiogram import Bot, Dispatcher, F
+from aiohttp import web
 from aiogram.filters import (IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter,
                              Command)
+from dotenv import load_dotenv
 from aiogram.types import (CallbackQuery, ChatMemberUpdated, ChatPermissions,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
 from media_check import is_bad_site, is_nsfw, load_domains
 
 # ===== НАСТРОЙКИ =====
+load_dotenv()  # читает файл .env из этой папки
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # ваш ID: сюда идут журнал и жалобы
 WELCOME = ("👋 Қош келдіңіз, {name}!\n"
@@ -69,7 +72,7 @@ repeats = defaultdict(deque)     # (чат, человек) -> [(время, т�
 last_report: dict = {}
 last_welcome: dict = {}
 
-db = sqlite3.connect("warns.db")
+db = sqlite3.connect(os.getenv("DB_PATH", "warns.db"))
 db.execute("CREATE TABLE IF NOT EXISTS warns"
            "(chat INTEGER, user INTEGER, n INTEGER, PRIMARY KEY(chat, user))")
 db.execute("CREATE TABLE IF NOT EXISTS bad_sets(name TEXT PRIMARY KEY)")
@@ -435,11 +438,28 @@ async def on_join(event: ChatMemberUpdated):
     last_welcome[event.chat.id] = sent.message_id
 
 
+async def start_web():
+    """Для Web Service на Render: открывает порт, который он ждёт."""
+    port = os.getenv("PORT")
+    if not port:  # на компьютере и в Background Worker не нужен
+        return
+    app = web.Application()
+
+    async def alive(request):
+        return web.Response(text="OK")
+
+    app.router.add_get("/", alive)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+
+
 async def main():
     global bot
     logging.basicConfig(level=logging.INFO)
     if not TOKEN:
         raise SystemExit("Укажите токен в переменной BOT_TOKEN")
+    await start_web()
     load_domains()
     bot = Bot(TOKEN)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())

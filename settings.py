@@ -16,7 +16,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 router = Router()
-SUPPORT = os.getenv("SUPPORT_USERNAME", "Tg_Adasan")  # без @
+# можно писать с @ или ссылкой: всё лишнее отрежется
+SUPPORT = (os.getenv("SUPPORT_USERNAME", "").strip().rstrip("/")
+           .split("/")[-1].lstrip("@") or "Tg_Adasan")
 db = sqlite3.connect(os.getenv("DB_PATH", "warns.db"))
 db.executescript("""
 CREATE TABLE IF NOT EXISTS chats(chat INTEGER PRIMARY KEY, title TEXT, type TEXT, owner INTEGER);
